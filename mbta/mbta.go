@@ -1,62 +1,337 @@
 // Package mbta is the library behind the mbta command line:
-// the HTTP client, request shaping, and the typed data models for mbta.
+// the HTTP client, request shaping, and the typed data models for the
+// Massachusetts Bay Transportation Authority public API (api-v3.mbta.com).
 //
-// The Client here is the spine every command shares. It sets a real
-// User-Agent, paces requests so a busy session stays polite, and retries the
-// transient failures (429 and 5xx) that any public site throws under load.
-// Build your endpoint calls and JSON decoding on top of it.
+// The free API requires no key. The Client sets a polite User-Agent, paces
+// requests, and retries transient failures (429 and 5xx) with a capped backoff.
 package mbta
 
 import (
 	"context"
+	"encoding/json"
 	"fmt"
 	"io"
 	"net/http"
-	"regexp"
+	neturl "net/url"
+	"strconv"
 	"strings"
+	"sync"
 	"time"
 )
 
-// DefaultUserAgent identifies the client to mbta. A real, honest
-// User-Agent is both polite and the thing most likely to keep you unblocked.
-const DefaultUserAgent = "mbta/dev (+https://github.com/tamnd/mbta-cli)"
+// Host is the MBTA API host.
+const Host = "api-v3.mbta.com"
 
-// Host is the site this client talks to, and the host the URI driver in
-// domain.go claims. The scaffold points it at mbta.com; change it once you
-// know the real endpoints you want to read.
-const Host = "mbta.com"
-
-// BaseURL is the root every request is built from.
-const BaseURL = "https://" + Host
-
-// Client talks to mbta over HTTP.
-type Client struct {
-	HTTP      *http.Client
+// Config holds all tunable parameters for the Client.
+type Config struct {
+	BaseURL   string
 	UserAgent string
-	// Rate is the minimum gap between requests. Zero means no pacing.
-	Rate    time.Duration
-	Retries int
-
-	last time.Time
+	Rate      time.Duration
+	Timeout   time.Duration
+	Retries   int
 }
 
-// NewClient returns a Client with sensible defaults: a 30s timeout, a 200ms
-// minimum gap between requests, and five retries on transient errors.
-func NewClient() *Client {
-	return &Client{
-		HTTP:      &http.Client{Timeout: 30 * time.Second},
-		UserAgent: DefaultUserAgent,
-		Rate:      200 * time.Millisecond,
-		Retries:   5,
+// DefaultConfig returns sensible defaults for the MBTA API.
+func DefaultConfig() Config {
+	return Config{
+		BaseURL:   "https://api-v3.mbta.com",
+		UserAgent: "Mozilla/5.0 (compatible; mbta-cli/dev; +https://github.com/tamnd/mbta-cli)",
+		Rate:      500 * time.Millisecond,
+		Timeout:   15 * time.Second,
+		Retries:   3,
 	}
 }
 
-// Get fetches url and returns the response body. It paces and retries according
-// to the client's settings. The caller owns nothing extra; the body is read
-// fully and closed here.
-func (c *Client) Get(ctx context.Context, url string) ([]byte, error) {
+// Client talks to the MBTA API over HTTP.
+type Client struct {
+	cfg  Config
+	http *http.Client
+	mu   sync.Mutex
+	last time.Time
+}
+
+// NewClient returns a Client configured with cfg.
+func NewClient(cfg Config) *Client {
+	return &Client{
+		cfg:  cfg,
+		http: &http.Client{Timeout: cfg.Timeout},
+	}
+}
+
+// --- JSON:API wire types ---
+
+type wireAttr = json.RawMessage
+
+type wireResource struct {
+	ID            string          `json:"id"`
+	Type          string          `json:"type"`
+	Attributes    json.RawMessage `json:"attributes"`
+	Relationships json.RawMessage `json:"relationships"`
+}
+
+type wireResp struct {
+	Data     []wireResource `json:"data"`
+	Included []wireResource `json:"included"`
+}
+
+// routeTypeName maps the integer route type to a human-readable label.
+func routeTypeName(t int) string {
+	switch t {
+	case 0:
+		return "Light Rail"
+	case 1:
+		return "Subway"
+	case 2:
+		return "Commuter Rail"
+	case 3:
+		return "Bus"
+	case 4:
+		return "Ferry"
+	default:
+		return strconv.Itoa(t)
+	}
+}
+
+// Routes returns subway/light rail routes. routeTypes is a comma-separated
+// list like "0,1" (0=Light Rail, 1=Subway). Empty means all types.
+func (c *Client) Routes(ctx context.Context, routeTypes string) ([]Route, error) {
+	q := neturl.Values{}
+	q.Set("fields[route]", "long_name,color,type,description")
+	if routeTypes != "" {
+		q.Set("filter[type]", routeTypes)
+	}
+	u := c.cfg.BaseURL + "/routes?" + q.Encode()
+	body, err := c.get(ctx, u)
+	if err != nil {
+		return nil, err
+	}
+	var resp wireResp
+	if err := json.Unmarshal(body, &resp); err != nil {
+		return nil, fmt.Errorf("decode routes: %w", err)
+	}
+	routes := make([]Route, 0, len(resp.Data))
+	for _, r := range resp.Data {
+		var attr struct {
+			Name  string `json:"long_name"`
+			Color string `json:"color"`
+			Type  int    `json:"type"`
+		}
+		if err := json.Unmarshal(r.Attributes, &attr); err != nil {
+			continue
+		}
+		routes = append(routes, Route{
+			ID:       r.ID,
+			Name:     attr.Name,
+			Color:    attr.Color,
+			Type:     attr.Type,
+			TypeName: routeTypeName(attr.Type),
+		})
+	}
+	return routes, nil
+}
+
+// Stops returns stops on a route.
+func (c *Client) Stops(ctx context.Context, routeID string, limit int) ([]Stop, error) {
+	q := neturl.Values{}
+	q.Set("filter[route]", routeID)
+	q.Set("fields[stop]", "name,municipality,latitude,longitude")
+	u := c.cfg.BaseURL + "/stops?" + q.Encode()
+	body, err := c.get(ctx, u)
+	if err != nil {
+		return nil, err
+	}
+	var resp wireResp
+	if err := json.Unmarshal(body, &resp); err != nil {
+		return nil, fmt.Errorf("decode stops: %w", err)
+	}
+	stops := make([]Stop, 0, len(resp.Data))
+	for _, r := range resp.Data {
+		var attr struct {
+			Name         string  `json:"name"`
+			Municipality string  `json:"municipality"`
+			Latitude     float64 `json:"latitude"`
+			Longitude    float64 `json:"longitude"`
+		}
+		if err := json.Unmarshal(r.Attributes, &attr); err != nil {
+			continue
+		}
+		stops = append(stops, Stop{
+			ID:           r.ID,
+			Name:         attr.Name,
+			Municipality: attr.Municipality,
+			Latitude:     attr.Latitude,
+			Longitude:    attr.Longitude,
+		})
+		if limit > 0 && len(stops) >= limit {
+			break
+		}
+	}
+	return stops, nil
+}
+
+// Predictions returns arrival/departure predictions for a route.
+// It resolves stop names from the included resources.
+func (c *Client) Predictions(ctx context.Context, routeID string, limit int) ([]Prediction, error) {
+	if limit <= 0 {
+		limit = 20
+	}
+	q := neturl.Values{}
+	q.Set("filter[route]", routeID)
+	q.Set("page[limit]", strconv.Itoa(limit))
+	q.Set("fields[prediction]", "departure_time,status,direction_id")
+	q.Set("include", "stop")
+	u := c.cfg.BaseURL + "/predictions?" + q.Encode()
+	body, err := c.get(ctx, u)
+	if err != nil {
+		return nil, err
+	}
+	var resp wireResp
+	if err := json.Unmarshal(body, &resp); err != nil {
+		return nil, fmt.Errorf("decode predictions: %w", err)
+	}
+
+	// Build a stop name index from included resources.
+	stopNames := map[string]string{}
+	for _, inc := range resp.Included {
+		if inc.Type == "stop" {
+			var attr struct {
+				Name string `json:"name"`
+			}
+			if err := json.Unmarshal(inc.Attributes, &attr); err == nil {
+				stopNames[inc.ID] = attr.Name
+			}
+		}
+	}
+
+	preds := make([]Prediction, 0, len(resp.Data))
+	for _, r := range resp.Data {
+		var attr struct {
+			DepartureTime string `json:"departure_time"`
+			Status        string `json:"status"`
+			DirectionID   int    `json:"direction_id"`
+		}
+		if err := json.Unmarshal(r.Attributes, &attr); err != nil {
+			continue
+		}
+		// Extract stop id from relationships.
+		stopID := relStopID(r.Relationships)
+		pred := Prediction{
+			ID:            r.ID,
+			DepartureTime: attr.DepartureTime,
+			Status:        attr.Status,
+			DirectionID:   attr.DirectionID,
+			StopName:      stopNames[stopID],
+		}
+		preds = append(preds, pred)
+	}
+	return preds, nil
+}
+
+// relStopID extracts relationships.stop.data.id from a raw JSON relationships block.
+func relStopID(raw json.RawMessage) string {
+	if len(raw) == 0 {
+		return ""
+	}
+	var rels struct {
+		Stop struct {
+			Data struct {
+				ID string `json:"id"`
+			} `json:"data"`
+		} `json:"stop"`
+	}
+	if err := json.Unmarshal(raw, &rels); err != nil {
+		return ""
+	}
+	return rels.Stop.Data.ID
+}
+
+// Vehicles returns live vehicle positions for a route.
+func (c *Client) Vehicles(ctx context.Context, routeID string, limit int) ([]Vehicle, error) {
+	q := neturl.Values{}
+	q.Set("filter[route]", routeID)
+	q.Set("fields[vehicle]", "label,current_status,latitude,longitude,speed")
+	u := c.cfg.BaseURL + "/vehicles?" + q.Encode()
+	body, err := c.get(ctx, u)
+	if err != nil {
+		return nil, err
+	}
+	var resp wireResp
+	if err := json.Unmarshal(body, &resp); err != nil {
+		return nil, fmt.Errorf("decode vehicles: %w", err)
+	}
+	vehicles := make([]Vehicle, 0, len(resp.Data))
+	for _, r := range resp.Data {
+		var attr struct {
+			Label     string  `json:"label"`
+			Status    string  `json:"current_status"`
+			Latitude  float64 `json:"latitude"`
+			Longitude float64 `json:"longitude"`
+			Speed     float64 `json:"speed"`
+		}
+		if err := json.Unmarshal(r.Attributes, &attr); err != nil {
+			continue
+		}
+		vehicles = append(vehicles, Vehicle{
+			ID:        r.ID,
+			Label:     attr.Label,
+			Status:    attr.Status,
+			Latitude:  attr.Latitude,
+			Longitude: attr.Longitude,
+			Speed:     attr.Speed,
+		})
+		if limit > 0 && len(vehicles) >= limit {
+			break
+		}
+	}
+	return vehicles, nil
+}
+
+// Alerts returns service alerts for a route.
+func (c *Client) Alerts(ctx context.Context, routeID string, limit int) ([]Alert, error) {
+	q := neturl.Values{}
+	if routeID != "" {
+		q.Set("filter[route]", routeID)
+	}
+	q.Set("fields[alert]", "header,description,effect,lifecycle,severity_level")
+	u := c.cfg.BaseURL + "/alerts?" + q.Encode()
+	body, err := c.get(ctx, u)
+	if err != nil {
+		return nil, err
+	}
+	var resp wireResp
+	if err := json.Unmarshal(body, &resp); err != nil {
+		return nil, fmt.Errorf("decode alerts: %w", err)
+	}
+	alerts := make([]Alert, 0, len(resp.Data))
+	for _, r := range resp.Data {
+		var attr struct {
+			Header      string `json:"header"`
+			Description string `json:"description"`
+			Effect      string `json:"effect"`
+			Lifecycle   string `json:"lifecycle"`
+			Severity    int    `json:"severity_level"`
+		}
+		if err := json.Unmarshal(r.Attributes, &attr); err != nil {
+			continue
+		}
+		alerts = append(alerts, Alert{
+			ID:          r.ID,
+			Header:      attr.Header,
+			Description: attr.Description,
+			Effect:      attr.Effect,
+			Lifecycle:   attr.Lifecycle,
+			Severity:    attr.Severity,
+		})
+		if limit > 0 && len(alerts) >= limit {
+			break
+		}
+	}
+	return alerts, nil
+}
+
+func (c *Client) get(ctx context.Context, url string) ([]byte, error) {
 	var lastErr error
-	for attempt := 0; attempt <= c.Retries; attempt++ {
+	for attempt := 0; attempt <= c.cfg.Retries; attempt++ {
 		if attempt > 0 {
 			select {
 			case <-ctx.Done():
@@ -76,125 +351,102 @@ func (c *Client) Get(ctx context.Context, url string) ([]byte, error) {
 	return nil, fmt.Errorf("get %s: %w", url, lastErr)
 }
 
-func (c *Client) do(ctx context.Context, url string) (body []byte, retry bool, err error) {
+func (c *Client) do(ctx context.Context, rawURL string) ([]byte, bool, error) {
 	c.pace()
-	req, err := http.NewRequestWithContext(ctx, http.MethodGet, url, nil)
+	req, err := http.NewRequestWithContext(ctx, http.MethodGet, rawURL, nil)
 	if err != nil {
 		return nil, false, err
 	}
-	req.Header.Set("User-Agent", c.UserAgent)
-
-	resp, err := c.HTTP.Do(req)
+	req.Header.Set("User-Agent", c.cfg.UserAgent)
+	req.Header.Set("Accept", "application/vnd.api+json")
+	resp, err := c.http.Do(req)
 	if err != nil {
 		return nil, true, err
 	}
 	defer func() { _ = resp.Body.Close() }()
-
 	if resp.StatusCode == http.StatusTooManyRequests || resp.StatusCode >= 500 {
 		return nil, true, fmt.Errorf("http %d", resp.StatusCode)
 	}
 	if resp.StatusCode != http.StatusOK {
 		return nil, false, fmt.Errorf("http %d", resp.StatusCode)
 	}
-
 	b, err := io.ReadAll(resp.Body)
-	if err != nil {
-		return nil, true, err
-	}
-	return b, false, nil
+	return b, err != nil, err
 }
 
-// pace blocks until at least Rate has passed since the previous request.
 func (c *Client) pace() {
-	if c.Rate <= 0 {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	if c.cfg.Rate <= 0 {
 		return
 	}
-	if wait := c.Rate - time.Since(c.last); wait > 0 {
+	if wait := c.cfg.Rate - time.Since(c.last); wait > 0 {
 		time.Sleep(wait)
 	}
 	c.last = time.Now()
 }
 
 func backoff(attempt int) time.Duration {
-	d := time.Duration(attempt) * 500 * time.Millisecond
-	if d > 5*time.Second {
-		d = 5 * time.Second
-	}
-	return d
+	return min(time.Duration(attempt)*500*time.Millisecond, 5*time.Second)
 }
 
-// Page is the scaffold's one example record: a single page, addressed by the
-// path that names it on mbta.com. It is a stand-in for the typed records you
-// will model from the real mbta endpoints. The kit struct tags make it
-// addressable as a resource URI (see domain.go): ID is the URI id, and Body is
-// the long text `mbta cat` and the Markdown export print.
-type Page struct {
-	ID    string `json:"id" kit:"id"`
-	URL   string `json:"url"`
-	Title string `json:"title,omitempty"`
-	Body  string `json:"body,omitempty" kit:"body"`
+// --- record types ---
+
+// Route is one transit route.
+type Route struct {
+	ID       string `json:"id"`
+	Name     string `json:"name"`
+	Color    string `json:"color,omitempty"`
+	Type     int    `json:"type"`
+	TypeName string `json:"type_name,omitempty"`
 }
 
-// GetPage fetches one page by its path (for example "wiki/Go") and returns it as
-// a record. The scaffold keeps a plain-text preview of the response as the body;
-// replace the parsing with the real fields once you know the endpoint's shape.
-func (c *Client) GetPage(ctx context.Context, path string) (*Page, error) {
-	path = strings.Trim(path, "/")
-	url := BaseURL + "/" + path
-	body, err := c.Get(ctx, url)
-	if err != nil {
-		return nil, err
-	}
-	return &Page{ID: path, URL: url, Title: path, Body: pageText(body)}, nil
+// Stop is one stop or station on a route.
+type Stop struct {
+	ID           string  `json:"id"`
+	Name         string  `json:"name"`
+	Municipality string  `json:"municipality,omitempty"`
+	Latitude     float64 `json:"latitude,omitempty"`
+	Longitude    float64 `json:"longitude,omitempty"`
 }
 
-// PageLinks fetches a page and returns the same-host pages it links to, as page
-// stubs. It shows the member-listing pattern the URI driver relies on: every
-// stub carries enough (an id and a URL) to be addressed and followed on its own.
-func (c *Client) PageLinks(ctx context.Context, path string, limit int) ([]*Page, error) {
-	path = strings.Trim(path, "/")
-	body, err := c.Get(ctx, BaseURL+"/"+path)
-	if err != nil {
-		return nil, err
-	}
-	var out []*Page
-	seen := map[string]bool{}
-	for _, p := range linkPaths(body) {
-		if seen[p] {
-			continue
-		}
-		seen[p] = true
-		out = append(out, &Page{ID: p, URL: BaseURL + "/" + p})
-		if limit > 0 && len(out) >= limit {
-			break
-		}
-	}
-	return out, nil
+// Prediction is one arrival/departure prediction.
+type Prediction struct {
+	ID            string `json:"id"`
+	DepartureTime string `json:"departure_time,omitempty"`
+	Status        string `json:"status,omitempty"`
+	DirectionID   int    `json:"direction_id"`
+	StopName      string `json:"stop_name,omitempty"`
 }
 
-var (
-	hrefRE = regexp.MustCompile(`href="(/[^":#?]+)"`)
-	tagRE  = regexp.MustCompile(`<[^>]+>`)
-)
+// Vehicle is one live vehicle position.
+type Vehicle struct {
+	ID        string  `json:"id"`
+	Label     string  `json:"label,omitempty"`
+	Status    string  `json:"current_status,omitempty"`
+	Latitude  float64 `json:"latitude,omitempty"`
+	Longitude float64 `json:"longitude,omitempty"`
+	Speed     float64 `json:"speed,omitempty"`
+}
 
-// linkPaths pulls the relative link targets out of an HTML response, so a list
-// op can turn each into an addressable page stub.
-func linkPaths(body []byte) []string {
-	var out []string
-	for _, m := range hrefRE.FindAllSubmatch(body, -1) {
-		if p := strings.Trim(string(m[1]), "/"); p != "" {
-			out = append(out, p)
+// Alert is one service alert.
+type Alert struct {
+	ID          string `json:"id"`
+	Header      string `json:"header"`
+	Description string `json:"description,omitempty"`
+	Effect      string `json:"effect,omitempty"`
+	Lifecycle   string `json:"lifecycle,omitempty"`
+	Severity    int    `json:"severity_level,omitempty"`
+}
+
+// stripPrefix removes an http/https host prefix from a URL and returns the path,
+// used by Classify when a user pastes a full URL.
+func stripPrefix(input, host string) string {
+	input = strings.TrimSpace(input)
+	for _, pfx := range []string{"https://" + host, "http://" + host} {
+		if strings.HasPrefix(input, pfx) {
+			return strings.TrimPrefix(input, pfx)
 		}
 	}
-	return out
-}
-
-// pageText reduces an HTML response to a short plain-text preview, a stand-in
-// for the typed extract a real endpoint would hand you.
-func pageText(body []byte) string {
-	s := strings.Join(strings.Fields(tagRE.ReplaceAllString(string(body), " ")), " ")
-	if len(s) > 500 {
-		s = s[:500]
-	}
-	return s
+	return input
 }
